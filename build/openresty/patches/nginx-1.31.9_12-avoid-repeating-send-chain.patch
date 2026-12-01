@@ -1,0 +1,93 @@
+Backport of the nginx 1.31.10 fix for CVE-2026-132779 (TLS 1.3 early data
+busy loop) and the related "nginx might hog CPU if SSL connections to
+backends were used" fix, onto nginx 1.31.9 as bundled in OpenResty 1.31.9.1.
+
+Source commits (nginx/nginx, Roman Arutyunyan):
+  a12a232e6472b39a53b5e31266846843e142950d
+    Core: avoid repeating send_chain() when it sent nothing
+  2c84628229bdeedd16db5980af6e8fdf754cc80d
+    Avoid repeating send_chain() when it sent nothing
+
+Paths rewritten to bundle/nginx-1.31.9/. Drop this patch when OpenResty
+bundles nginx >= 1.31.10.
+
+diff --git a/bundle/nginx-1.31.9/src/core/ngx_output_chain.c b/bundle/nginx-1.31.9/src/core/ngx_output_chain.c
+index eb467e06a8..b3a623e1c0 100644
+--- a/bundle/nginx-1.31.9/src/core/ngx_output_chain.c
++++ b/bundle/nginx-1.31.9/src/core/ngx_output_chain.c
+@@ -670,7 +670,7 @@ ngx_chain_writer(void *data, ngx_chain_t *in)
+ {
+     ngx_chain_writer_ctx_t *ctx = data;
+ 
+-    off_t              size;
++    off_t              size, sent;
+     ngx_chain_t       *cl, *ln, *chain;
+     ngx_connection_t  *c;
+ 
+@@ -787,6 +787,8 @@ ngx_chain_writer(void *data, ngx_chain_t *in)
+         return NGX_OK;
+     }
+ 
++    sent = c->sent;
++
+     chain = c->send_chain(c, ctx->out, ctx->limit);
+ 
+     ngx_log_debug1(NGX_LOG_DEBUG_CORE, c->log, 0,
+@@ -796,7 +798,7 @@ ngx_chain_writer(void *data, ngx_chain_t *in)
+         return NGX_ERROR;
+     }
+ 
+-    if (chain && c->write->ready) {
++    if (chain && c->write->ready && c->sent != sent) {
+         ngx_post_event(c->write, &ngx_posted_next_events);
+     }
+ 
+diff --git a/bundle/nginx-1.31.9/src/http/ngx_http_write_filter_module.c b/bundle/nginx-1.31.9/src/http/ngx_http_write_filter_module.c
+index 9188ee948d..a16c04a55c 100644
+--- a/bundle/nginx-1.31.9/src/http/ngx_http_write_filter_module.c
++++ b/bundle/nginx-1.31.9/src/http/ngx_http_write_filter_module.c
+@@ -47,7 +47,7 @@ ngx_module_t  ngx_http_write_filter_module = {
+ ngx_int_t
+ ngx_http_write_filter(ngx_http_request_t *r, ngx_chain_t *in)
+ {
+-    off_t                      size, sent, nsent, limit;
++    off_t                      size, sent, psent, nsent, limit;
+     ngx_uint_t                 last, flush, sync;
+     ngx_msec_t                 delay;
+     ngx_chain_t               *cl, *ln, **ll, *chain;
+@@ -308,13 +308,14 @@ ngx_http_write_filter(ngx_http_request_t *r, ngx_chain_t *in)
+ 
+     if (r->limit_rate) {
+ 
++        psent = sent;
+         nsent = c->sent;
+ 
+         if (r->limit_rate_after) {
+ 
+-            sent -= r->limit_rate_after;
+-            if (sent < 0) {
+-                sent = 0;
++            psent -= r->limit_rate_after;
++            if (psent < 0) {
++                psent = 0;
+             }
+ 
+             nsent -= r->limit_rate_after;
+@@ -323,7 +324,7 @@ ngx_http_write_filter(ngx_http_request_t *r, ngx_chain_t *in)
+             }
+         }
+ 
+-        delay = (ngx_msec_t) ((nsent - sent) * 1000 / r->limit_rate);
++        delay = (ngx_msec_t) ((nsent - psent) * 1000 / r->limit_rate);
+ 
+         if (delay > 0) {
+             c->write->delayed = 1;
+@@ -331,7 +332,7 @@ ngx_http_write_filter(ngx_http_request_t *r, ngx_chain_t *in)
+         }
+     }
+ 
+-    if (chain && c->write->ready && !c->write->delayed) {
++    if (chain && c->write->ready && !c->write->delayed && sent != c->sent) {
+         ngx_post_event(c->write, &ngx_posted_next_events);
+     }
+ 
